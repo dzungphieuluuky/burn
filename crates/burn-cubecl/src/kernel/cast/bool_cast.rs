@@ -8,6 +8,7 @@ use burn_backend::cubecl::dtype_to_storage_type;
 use burn_std::DType;
 use cubecl::{
     CubeDim, calculate_cube_count_elemwise,
+    features::TypeUsage,
     num_traits::Zero,
     prelude::*,
     std::tensor::layout::linear::{LinearView, LinearViewMut},
@@ -33,6 +34,16 @@ fn bool_cast_kernel<B: Int, T: Numeric, N: Size>(
 ///
 /// Any nonzero U8 or U32 value represents true, so normalize to 0 or 1 before casting.
 pub fn bool_cast(tensor: CubeTensor, out_dtype: DType) -> CubeTensor {
+    let out_storage = dtype_to_storage_type(out_dtype);
+    assert!(
+        tensor
+            .client
+            .properties()
+            .type_usage(out_storage)
+            .is_superset(TypeUsage::Buffer | TypeUsage::Conversion),
+        "Unsupported output dtype `{out_dtype:?}` for `bool_cast` on this device"
+    );
+
     let output = empty_device_dtype(
         tensor.client.clone(),
         tensor.device.clone(),

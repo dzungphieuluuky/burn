@@ -57,3 +57,28 @@ fn test_bool_into_int_flipped_2d() {
         .into_data()
         .assert_eq(&TensorData::from([[0i64, 1], [1, 0]]), false);
 }
+
+#[test]
+fn cast_bool_to_i64() {
+    let device = burn_tensor::Device::default();
+    let tensor = TestTensorBool::<1>::from([true, false, true]);
+
+    if device.supports_dtype(DType::I64) {
+        let output = tensor.cast(IntDType::I64);
+        assert_eq!(output.dtype(), DType::I64);
+        output
+            .into_data()
+            .assert_eq(&TensorData::from([1i64, 0, 1]), false);
+    } else {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = tensor.cast(IntDType::I64);
+            }));
+            assert!(
+                result.is_err(),
+                "casting bool to unsupported I64 should panic"
+            );
+        }
+    }
+}
