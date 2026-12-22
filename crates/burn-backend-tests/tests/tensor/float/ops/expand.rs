@@ -156,3 +156,62 @@ fn should_fail_expand_shape_rank_mismatch_longer() {
     // Passing a Shape with rank 3 to expand targeting rank 2 must be rejected.
     let _: TestTensor<2> = tensor.expand(Shape::from([1, 2, 3]));
 }
+
+#[test]
+fn expand_broadcast_keeps_input_dim_for_target_one() {
+    let device = Default::default();
+    let tensor = TestTensor::<1>::from_data([1.0, 2.0, 3.0], &device);
+    let expanded: TestTensor<1> = tensor.expand_broadcast([1]);
+    assert_eq!(expanded.dims(), [3]);
+    expanded
+        .into_data()
+        .assert_eq(&TensorData::from([1.0, 2.0, 3.0]), false);
+}
+
+#[test]
+fn expand_broadcast_extends_rank_and_applies_max_semantics() {
+    let device = Default::default();
+    let tensor = TestTensor::<2>::from_data([[1.0], [2.0], [3.0]], &device);
+    let expanded: TestTensor<3> = tensor.expand_broadcast([2, 1, 4]);
+    assert_eq!(expanded.dims(), [2, 3, 4]);
+    let expected = TensorData::from([
+        [
+            [1.0, 1.0, 1.0, 1.0],
+            [2.0, 2.0, 2.0, 2.0],
+            [3.0, 3.0, 3.0, 3.0],
+        ],
+        [
+            [1.0, 1.0, 1.0, 1.0],
+            [2.0, 2.0, 2.0, 2.0],
+            [3.0, 3.0, 3.0, 3.0],
+        ],
+    ]);
+    expanded.into_data().assert_eq(&expected, false);
+}
+
+#[test]
+fn expand_broadcast_preserves_zero_dim_for_target_one() {
+    let device = Default::default();
+    let tensor = TestTensor::<1>::empty([0], &device);
+    let expanded: TestTensor<1> = tensor.expand_broadcast([1]);
+    assert_eq!(expanded.dims(), [0]);
+}
+
+#[test]
+fn expand_broadcast_supports_negative_one_dim() {
+    let device = Default::default();
+    let tensor = TestTensor::<2>::from_data([[1.0, 2.0, 3.0]], &device);
+    let expanded: TestTensor<2> = tensor.expand_broadcast([2, -1]);
+    assert_eq!(expanded.dims(), [2, 3]);
+    expanded
+        .into_data()
+        .assert_eq(&TensorData::from([[1.0, 2.0, 3.0], [1.0, 2.0, 3.0]]), false);
+}
+
+#[test]
+#[should_panic(expected = "can't be broadcasted")]
+fn should_fail_expand_broadcast_incompatible_dims() {
+    let device = Default::default();
+    let tensor = TestTensor::<1>::from_data([1.0, 2.0, 3.0], &device);
+    let _: TestTensor<1> = tensor.expand_broadcast([4]);
+}

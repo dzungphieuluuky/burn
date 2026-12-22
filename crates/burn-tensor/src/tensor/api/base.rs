@@ -3248,6 +3248,49 @@ where
         Tensor::<D2, K>::new(K::expand(self.primitive, shape))
     }
 
+    /// Broadcast the tensor using NumPy/ONNX max-semantics.
+    ///
+    /// Unlike [`expand`](Tensor::expand), a target dimension of `1` preserves the corresponding
+    /// right-aligned input dimension instead of panicking (including `0`-sized dimensions).
+    /// `-1` is also accepted to keep the input dimension.
+    ///
+    /// # Arguments
+    ///
+    /// * `shape` - The target broadcast shape. Its rank must be greater than or equal to `D`.
+    ///
+    /// # Panics
+    ///
+    /// If the tensor cannot be broadcasted to the resolved shape, or if `D2 < D`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use burn_tensor::Tensor;
+    ///
+    /// let device = Default::default();
+    /// let tensor = Tensor::<1>::from_data([1.0, 2.0, 3.0], &device);
+    /// let expanded: Tensor<1> = tensor.expand_broadcast([1]);
+    /// assert_eq!(expanded.dims(), [3]);
+    /// ```
+    pub fn expand_broadcast<const D2: usize, S: BroadcastArgs<D, D2>>(
+        self,
+        shape: S,
+    ) -> Tensor<D2, K> {
+        let input_shape = self.shape();
+        let mut target = shape.into_shape(&input_shape);
+        let input_rank = input_shape.rank();
+        let target_rank = target.rank();
+        if target_rank >= input_rank {
+            let offset = target_rank - input_rank;
+            for i in 0..input_rank {
+                if target[offset + i] == 1 {
+                    target[offset + i] = input_shape[i];
+                }
+            }
+        }
+        self.expand(target)
+    }
+
     /// Unfold windows along a dimension.
     ///
     /// Returns a view of the tensor with all complete windows of size `size` in dimension `dim`;
