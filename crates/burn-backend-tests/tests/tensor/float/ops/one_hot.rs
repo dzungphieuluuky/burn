@@ -147,3 +147,32 @@ fn one_hot_fill_truncates_fractional_indices_before_range_check() {
     ]);
     one_hot_tensor.into_data().assert_eq(&expected, false);
 }
+
+#[test]
+fn one_hot_fill_single_class_and_axis_zero() {
+    let device = Default::default();
+    let single = TestTensor::<1>::from_data([0.0f32], &device);
+    let result: TestTensor<2> = single.one_hot_fill(1, 1.0, 0.0, 0);
+    assert_eq!(result.dims(), [1, 1]);
+    result
+        .into_data()
+        .assert_eq(&TensorData::from([[1.0]]), false);
+
+    let tensor = TestTensor::<1>::from_data([0.0f32, -1.0, -1.5, 1.0, -2.0], &device);
+    let result: TestTensor<2> = tensor.one_hot_fill(1, 5.0, 2.0, -1);
+    result.into_data().assert_eq(
+        &TensorData::from([[5.0], [5.0], [5.0], [2.0], [2.0]]),
+        false,
+    );
+}
+
+#[test]
+fn one_hot_fill_empty_input_gives_empty_output() {
+    let device = Default::default();
+    let tensor = TestTensor::<1>::empty([0], &device);
+    let last_axis: TestTensor<2> = tensor.clone().one_hot_fill(3, 1.0, 0.0, -1);
+    assert_eq!(last_axis.dims(), [0, 3]);
+
+    let first_axis: TestTensor<2> = tensor.one_hot_fill(3, 1.0, 0.0, 0);
+    assert_eq!(first_axis.dims(), [3, 0]);
+}

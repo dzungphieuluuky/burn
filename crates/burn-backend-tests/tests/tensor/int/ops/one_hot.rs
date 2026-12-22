@@ -191,3 +191,95 @@ fn int_one_hot_accepts_class_count_above_index_dtype_max() {
 
     assert_eq!(one_hot_tensor.dims(), [1, 128]);
 }
+
+#[test]
+fn one_hot_fill_index_33_in_34_classes() {
+    let tensor = TestTensorInt::<1>::from([33]);
+    let one_hot_tensor: TestTensorInt<2> = tensor.one_hot_fill(34, 1.0, 0.0, -1);
+
+    let mut expected = vec![0i32; 34];
+    expected[33] = 1;
+    one_hot_tensor
+        .into_data()
+        .assert_eq(&TensorData::new(expected, [1, 34]), false);
+}
+
+#[test]
+fn one_hot_fill_empty_input_gives_empty_output() {
+    let device = Default::default();
+    let tensor = TestTensorInt::<1>::empty([0], &device);
+    let one_hot_tensor: TestTensorInt<2> = tensor.one_hot_fill(3, 1.0, 0.0, -1);
+    assert_eq!(one_hot_tensor.dims(), [0, 3]);
+}
+
+// U32 is not supported on every backend
+#[cfg(feature = "flex")]
+#[test]
+fn one_hot_fill_unsigned_u32_max_gives_off_value_row() {
+    let device = Default::default();
+    let tensor = TestTensorInt::<1>::from_data(
+        TensorData::from([1u32, u32::MAX]),
+        (&device, burn_tensor::DType::U32),
+    );
+
+    let one_hot_tensor: TestTensorInt<2> = tensor.one_hot_fill(3, 5.0, 1.0, -1);
+
+    one_hot_tensor
+        .into_data()
+        .assert_eq(&TensorData::from([[1u32, 5, 1], [1, 1, 1]]), false);
+}
+
+// U8 is not supported on every backend
+#[cfg(feature = "flex")]
+#[test]
+fn one_hot_fill_u8_with_num_classes_above_dtype_max() {
+    let device = Default::default();
+    let tensor = TestTensorInt::<1>::from_data(
+        TensorData::from([0u8, 255u8]),
+        (&device, burn_tensor::DType::U8),
+    );
+
+    let one_hot_tensor: TestTensorInt<2> = tensor.one_hot_fill(256, 1.0, 0.0, -1);
+
+    let mut expected = vec![0u8; 2 * 256];
+    expected[0] = 1;
+    expected[256 + 255] = 1;
+    one_hot_tensor
+        .into_data()
+        .assert_eq(&TensorData::new(expected, [2, 256]), false);
+}
+
+// I8 is not supported on every backend
+#[cfg(feature = "flex")]
+#[test]
+fn one_hot_fill_i8_at_dtype_max_bound() {
+    let tensor = TestTensorInt::<1>::from([-128, -127, 126, 127]).cast(burn_tensor::DType::I8);
+
+    let one_hot_tensor: TestTensorInt<2> = tensor.one_hot_fill(127, 1.0, 0.0, -1);
+
+    let mut expected = vec![0i8; 4 * 127];
+    // -128 is out of range for 127 classes; -127 wraps to 0; 126 is class 126; 127 is out of range.
+    expected[127] = 1;
+    expected[2 * 127 + 126] = 1;
+    one_hot_tensor
+        .into_data()
+        .assert_eq(&TensorData::new(expected, [4, 127]), false);
+}
+
+// I32 is checked explicitly here even when the default int dtype is I64
+#[cfg(feature = "flex")]
+#[test]
+fn one_hot_fill_i32_extremes_give_off_value_rows() {
+    let device = Default::default();
+    let tensor = TestTensorInt::<1>::from_data(
+        TensorData::from([i32::MIN, -1, 2, i32::MAX]),
+        (&device, burn_tensor::DType::I32),
+    );
+
+    let one_hot_tensor: TestTensorInt<2> = tensor.one_hot_fill(3, 5.0, 1.0, -1);
+
+    one_hot_tensor.into_data().assert_eq(
+        &TensorData::from([[1i32, 1, 1], [1, 1, 5], [1, 1, 5], [1, 1, 1]]),
+        false,
+    );
+}

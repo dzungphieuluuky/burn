@@ -1,6 +1,6 @@
 use alloc::{boxed::Box, vec::Vec};
 use burn_backend::{ElementConversion, Scalar};
-use burn_std::{AsIndex, IndexingUpdateOp, IntDType};
+use burn_std::{AsIndex, DType, IndexingUpdateOp, IntDType, bf16, f16};
 
 use crate::check::unwrap_dim_index;
 use crate::kind::Ordered;
@@ -390,12 +390,38 @@ where
         check!(TensorCheck::quantized_unsupported("One Hot", self.dtype()));
         let axis = unwrap_dim_index(axis.try_dim_index(D + 1), "One Hot");
 
-        let classes = if num_classes == 0 {
-            Vec::new()
-        } else {
-            one_hot_classes(&self.to_data(), num_classes)
-        };
-        self.one_hot_from_classes(num_classes, on_value, off_value, axis, &classes)
+        let index_shape = self.shape();
+        let mut shape = index_shape.clone();
+        let device = self.device();
+        let dtype = self.dtype();
+
+        shape.insert(axis, num_classes);
+
+        // Initialize the output tensor with the off_value
+        let output = Tensor::full(shape, off_value, (&device, dtype));
+
+        // Every index is out of range when there are no classes, and there is nothing to scatter
+        // for empty inputs.
+        if num_classes == 0 || index_shape.num_elements() == 0 {
+            return output;
+        }
+
+        let (adjusted_indices, out_of_range) = one_hot_indices_on_device(self, num_classes);
+
+        // Unsqueeze the indices tensor along the specified axis
+        let indices_unsqueezed: Tensor<D2, Int> = adjusted_indices.unsqueeze_dim(axis);
+
+        // Out-of-range positions scatter off_value, so their row stays unchanged
+        let on_values = Tensor::full(indices_unsqueezed.shape(), on_value, (&device, dtype))
+            .mask_fill(out_of_range.unsqueeze_dim(axis), off_value);
+
+        // Scatter on_value at the appropriate indices to create the one-hot representation
+        output.scatter(
+            axis,
+            indices_unsqueezed,
+            on_values,
+            IndexingUpdateOp::Assign,
+        )
     }
 
     fn one_hot_from_classes<const D2: usize>(
@@ -1344,4 +1370,222 @@ fn one_hot_classes(indices: &TensorData, num_classes: usize) -> Vec<Option<usize
             (0..num_classes).contains(&class).then_some(class as usize)
         })
         .collect()
+}
+
+/// Normalizes `indices` into valid class positions in `[0, num_classes)` without reading data
+/// back to the host. Out-of-range positions get index `0` and `true` in the returned mask so the
+/// caller can scatter `off_value` safely on backends whose scatter kernel skips bounds checks.
+///
+/// Matches [`one_hot_classes`]: floats are truncated toward zero before checking
+/// `[-num_classes, num_classes)`, NaN/infinities/out-of-range values are masked out, and class
+/// bounds never depend on the index dtype.
+fn one_hot_indices_on_device<const D: usize, K: Ordered>(
+    indices: Tensor<D, K>,
+    num_classes: usize,
+) -> (Tensor<D, Int>, Tensor<D, Bool>) {
+    let device = indices.device();
+    let dtype = indices.dtype();
+    let index_shape = indices.shape();
+    let device_int_dtype = indices.primitive.device_settings().int_dtype;
+    let index_dtype = if device_int_dtype == IntDType::I64 || num_classes > i32::MAX as usize {
+        IntDType::I64
+    } else {
+        IntDType::I32
+    };
+    let limit = i64::try_from(num_classes).unwrap_or(i64::MAX);
+
+    if dtype.is_uint() {
+        let dtype_max = match dtype {
+            DType::U8 => u8::MAX as u64,
+            DType::U16 => u16::MAX as u64,
+            DType::U32 => u32::MAX as u64,
+            DType::U64 => u64::MAX,
+            _ => unreachable!(),
+        };
+        let int_tensor = Tensor::<D, Int>::new(indices.primitive);
+        let limit_u64 = limit as u64;
+        // Check range before casting to a signed index dtype so values above `i32::MAX`/`i64::MAX`
+        // do not wrap into negative in-range indices.
+        let (in_range, out_of_range) = if limit_u64 > dtype_max {
+            (int_tensor, Tensor::full(index_shape, false, &device))
+        } else {
+            let out_of_range = int_tensor.clone().lower_scalar(limit_u64).bool_not();
+            let in_range = int_tensor.mask_fill(out_of_range.clone(), 0u64);
+            (in_range, out_of_range)
+        };
+        return (in_range.cast(index_dtype), out_of_range);
+    }
+
+    let (in_range, out_of_range) = if dtype.is_float() {
+        let truncated = Tensor::<D, Float>::new(indices.primitive).trunc();
+        let (lo, hi) = one_hot_float_bounds(limit as u64, dtype);
+        // Comparing against exact rounded bounds in `dtype` rejects NaN, infinities, and values
+        // outside `[-num_classes, num_classes)` before casting to int.
+        let out_of_range = truncated
+            .clone()
+            .greater_equal_scalar(lo)
+            .bool_and(truncated.clone().lower_scalar(hi))
+            .bool_not();
+        let in_range = truncated
+            .mask_fill(out_of_range.clone(), 0.0)
+            .cast(index_dtype);
+        (in_range, out_of_range)
+    } else {
+        let dtype_max = match dtype {
+            DType::I8 => i8::MAX as i64,
+            DType::I16 => i16::MAX as i64,
+            DType::I32 => i32::MAX as i64,
+            DType::I64 => i64::MAX,
+            _ => unreachable!(),
+        };
+        let int_tensor = Tensor::<D, Int>::new(indices.primitive);
+        // Check range before widening/narrowing so e.g. `i64` values don't truncate into range and
+        // `i8` with `num_classes >= 128` doesn't overflow the scalar bounds.
+        if limit > dtype_max {
+            (
+                int_tensor.cast(index_dtype),
+                Tensor::full(index_shape.clone(), false, &device),
+            )
+        } else {
+            let out_of_range = int_tensor
+                .clone()
+                .greater_equal_scalar(-limit)
+                .bool_and(int_tensor.clone().lower_scalar(limit))
+                .bool_not();
+            let in_range = int_tensor
+                .mask_fill(out_of_range.clone(), 0i64)
+                .cast(index_dtype);
+            (in_range, out_of_range)
+        }
+    };
+
+    // Add `num_classes` only to negative positions so positive indices cannot overflow `index_dtype`.
+    let is_neg = in_range.clone().lower_scalar(0i64);
+    let offset =
+        Tensor::zeros(index_shape, (&device, DType::from(index_dtype))).mask_fill(is_neg, limit);
+    (in_range.add(offset), out_of_range)
+}
+
+/// Returns `(lo, hi)` in `dtype` (stored as `f64`) such that for every value `x` of `dtype`,
+/// `x >= lo && x < hi` is equivalent to `x >= -n && x < n` in exact real arithmetic.
+///
+/// Requires `1 <= n <= i64::MAX as u64`.
+fn one_hot_float_bounds(n: u64, dtype: DType) -> (f64, f64) {
+    let n_u128 = u128::from(n);
+    match dtype {
+        DType::F16 => {
+            let raw = f16::from_f64(n as f64);
+            if !raw.is_finite() {
+                return ((-f16::MAX).to_f64(), f64::INFINITY);
+            }
+            let raw_val = raw.to_f64() as u128;
+            let hi = if raw_val < n_u128 {
+                f16::from_bits(raw.to_bits() + 1)
+            } else {
+                raw
+            };
+            let lo_abs = if raw_val > n_u128 {
+                f16::from_bits(raw.to_bits() - 1)
+            } else {
+                raw
+            };
+            (-lo_abs.to_f64(), hi.to_f64())
+        }
+        DType::BF16 => {
+            let raw = bf16::from_f64(n as f64);
+            if !raw.is_finite() {
+                return ((-bf16::MAX).to_f64(), f64::INFINITY);
+            }
+            let raw_val = raw.to_f64() as u128;
+            let hi = if raw_val < n_u128 {
+                bf16::from_bits(raw.to_bits() + 1)
+            } else {
+                raw
+            };
+            let lo_abs = if raw_val > n_u128 {
+                bf16::from_bits(raw.to_bits() - 1)
+            } else {
+                raw
+            };
+            (-lo_abs.to_f64(), hi.to_f64())
+        }
+        DType::F32 | DType::Flex32 => {
+            let raw = n as f32;
+            let raw_val = raw as u128;
+            let hi = if raw_val < n_u128 {
+                f32::from_bits(raw.to_bits() + 1)
+            } else {
+                raw
+            };
+            let lo_abs = if raw_val > n_u128 {
+                f32::from_bits(raw.to_bits() - 1)
+            } else {
+                raw
+            };
+            (f64::from(-lo_abs), f64::from(hi))
+        }
+        DType::F64 => {
+            let raw = n as f64;
+            let raw_val = raw as u128;
+            let hi = if raw_val < n_u128 {
+                f64::from_bits(raw.to_bits() + 1)
+            } else {
+                raw
+            };
+            let lo_abs = if raw_val > n_u128 {
+                f64::from_bits(raw.to_bits() - 1)
+            } else {
+                raw
+            };
+            (-lo_abs, hi)
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_hot_float_bounds_exact_for_all_float_dtypes() {
+        assert_eq!(one_hot_float_bounds(1, DType::F16), (-1.0, 1.0));
+        assert_eq!(one_hot_float_bounds(2049, DType::F16), (-2048.0, 2050.0));
+        assert_eq!(
+            one_hot_float_bounds(65_504, DType::F16),
+            (-65_504.0, 65_504.0)
+        );
+        assert_eq!(
+            one_hot_float_bounds(65_505, DType::F16),
+            (-65_504.0, f64::INFINITY)
+        );
+        assert_eq!(
+            one_hot_float_bounds(100_000, DType::F16),
+            (-65_504.0, f64::INFINITY)
+        );
+
+        assert_eq!(one_hot_float_bounds(1, DType::BF16), (-1.0, 1.0));
+        assert_eq!(one_hot_float_bounds(257, DType::BF16), (-256.0, 258.0));
+
+        assert_eq!(one_hot_float_bounds(1, DType::F32), (-1.0, 1.0));
+        assert_eq!(one_hot_float_bounds(1, DType::Flex32), (-1.0, 1.0));
+        assert_eq!(
+            one_hot_float_bounds((1 << 24) + 1, DType::F32),
+            (-16_777_216.0, 16_777_218.0)
+        );
+        assert_eq!(
+            one_hot_float_bounds((1 << 24) + 3, DType::F32),
+            (-16_777_218.0, 16_777_220.0)
+        );
+
+        assert_eq!(one_hot_float_bounds(1, DType::F64), (-1.0, 1.0));
+        assert_eq!(
+            one_hot_float_bounds((1 << 53) + 1, DType::F64),
+            (-9_007_199_254_740_992.0, 9_007_199_254_740_994.0)
+        );
+        assert_eq!(
+            one_hot_float_bounds(i64::MAX as u64, DType::F64),
+            (-9_223_372_036_854_774_784.0, 9_223_372_036_854_775_808.0)
+        );
+    }
 }
