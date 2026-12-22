@@ -318,3 +318,22 @@ fn test_bilinear_align_corners_output_size_one() {
         false,
     );
 }
+
+#[test]
+fn test_bilinear_align_corners_single_column() {
+    let device = Default::default();
+    let input = TestTensor::<4>::from_data([[[[10.0, 100.0], [30.0, 300.0]]]], &device);
+
+    let output = interpolate(
+        input,
+        InterpolateOptions::new(InterpolateMode::Bilinear {
+            coordinate_transform: CoordinateTransformMode::AlignCorners,
+        })
+        .with_output_size([3, 1]),
+    );
+
+    assert_eq!(output.dims(), [1, 1, 3, 1]);
+    TestTensor::<4>::from_data([[[[10.0], [20.0], [30.0]]]], &device)
+        .into_data()
+        .assert_approx_eq::<FloatElem>(&output.into_data(), Tolerance::default());
+}
